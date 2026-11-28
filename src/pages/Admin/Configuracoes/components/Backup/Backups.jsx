@@ -4,7 +4,7 @@ import Select from "react-select";
 import {
   FiDownload, FiTrash2, FiRefreshCw, FiSave,
   FiDatabase, FiFileText, FiAlertCircle,
-  FiRotateCcw, FiChevronDown, FiChevronUp, FiLock, FiEye, FiEyeOff,
+  FiRotateCcw, FiCheckCircle, FiChevronDown, FiChevronUp, FiLock, FiEye, FiEyeOff,
 } from "react-icons/fi";
 import {
   listarBackups, salvarBackup, 
@@ -64,6 +64,7 @@ export default function Backups() {
   const [showRestoreSenha, setShowRestoreSenha] = useState(false);
   const [restoreErro, setRestoreErro]       = useState("");
   const [restaurando, setRestaurando]       = useState(false);
+  const [restoreSucesso, setRestoreSucesso] = useState(null); // { arquivo, total, seguranca }
 
   const showToast = useCallback((msg, tipo = "success") => {
     setToast({ msg, tipo });
@@ -169,8 +170,13 @@ export default function Backups() {
     try {
       const res = await restaurarBackup(confirmRestore, restoreSenha);
       if (res.ok) {
-        showToast(`Restauração concluída: ${Object.values(res.restauradas).reduce((a,b)=>a+b,0)} registros restaurados.`);
+        setRestoreSucesso({
+          arquivo: confirmRestore,
+          total: Object.values(res.restauradas || {}).reduce((a, b) => a + b, 0),
+          seguranca: res.backup_seguranca,
+        });
         setConfirmRestore(null);
+        setRestoreSenha("");
       } else {
         const errMsg = res.erros?.map(e => e.tabela).join(", ");
         showToast(`Restauração com erros em: ${errMsg}`, "error");
@@ -383,6 +389,40 @@ export default function Backups() {
             <div className="bk-modal-actions">
               <button className="bk-btn bk-btn--ghost" onClick={() => setConfirmDelete(null)}>Cancelar</button>
               <button className="bk-btn bk-btn--danger" onClick={() => handleExcluir(confirmDelete)}>Excluir</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Restauração concluída */}
+      {restoreSucesso && (
+        <div className="bk-overlay">
+          <div className="bk-modal bk-modal--restore" role="alertdialog" aria-labelledby="bk-sucesso-titulo">
+            <FiCheckCircle className="bk-modal-icon bk-modal-icon--success" size={34} />
+            <h3 id="bk-sucesso-titulo">Backup restaurado com sucesso!</h3>
+            <p>
+              O banco de dados foi restaurado para o estado do arquivo:
+            </p>
+            <div className="bk-restore-filename">{restoreSucesso.arquivo}</div>
+            <p>
+              <strong>{formatNum(restoreSucesso.total)}</strong> registros restaurados.
+            </p>
+            {restoreSucesso.seguranca && (
+              <p className="bk-restore-warning">
+                Um backup de segurança do estado anterior foi salvo como{" "}
+                <strong>{restoreSucesso.seguranca}</strong>.
+              </p>
+            )}
+            <p className="bk-restore-warning">
+              Por segurança, sessões ativas podem ser encerradas. Se o sistema pedir login, entre novamente.
+            </p>
+            <div className="bk-modal-actions">
+              <button
+                className="bk-btn bk-btn--primary"
+                onClick={() => { setRestoreSucesso(null); carregar(); }}
+              >
+                <FiCheckCircle /> Entendi
+              </button>
             </div>
           </div>
         </div>

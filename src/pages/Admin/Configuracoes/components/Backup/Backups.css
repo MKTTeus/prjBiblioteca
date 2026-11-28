@@ -331,6 +331,7 @@
 }
 .bk-modal-icon--danger  { color: #ef4444; }
 .bk-modal-icon--restore { color: #7c3aed; }
+.bk-modal-icon--success { color: #16a34a; }
 
 .bk-modal h3 {
   margin: 0 0 10px;
