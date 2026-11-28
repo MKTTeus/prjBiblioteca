@@ -65,6 +65,7 @@ export default function Backups() {
   const [restoreErro, setRestoreErro]       = useState("");
   const [restaurando, setRestaurando]       = useState(false);
   const [restoreSucesso, setRestoreSucesso] = useState(null); // { arquivo, total, seguranca }
+  const [backupDestaque, setBackupDestaque] = useState(null); // nome do backup recém-criado
 
   const showToast = useCallback((msg, tipo = "success") => {
     setToast({ msg, tipo });
@@ -96,11 +97,21 @@ export default function Backups() {
 
   useEffect(() => { carregar(); loadConfiguracoes(); }, [carregar, loadConfiguracoes]);
 
+  // Rola até o backup recém-criado para que ele seja fácil de localizar.
+  useEffect(() => {
+    if (!backupDestaque) return;
+    const linha = Array.from(document.querySelectorAll("[data-backup-nome]"))
+      .find(el => el.getAttribute("data-backup-nome") === backupDestaque);
+    if (linha) linha.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [backupDestaque, backups]);
+
   const handleSalvar = async () => {
     setSalvando(true);
     try {
       const res = await salvarBackup();
       showToast(`Backup salvo: ${res.arquivo}`);
+      setBackupDestaque(res.arquivo);
+      setTimeout(() => setBackupDestaque(atual => (atual === res.arquivo ? null : atual)), 15000);
       await carregar();
     } catch {
       showToast("Erro ao gerar backup. Tente novamente.", "error");
@@ -291,10 +302,14 @@ export default function Backups() {
               <tbody>
                 {backups.map((b) => (
                   <React.Fragment key={b.nome}>
-                    <tr className="bk-row">
+                    <tr
+                      className={`bk-row${b.nome === backupDestaque ? " bk-row--novo" : ""}`}
+                      data-backup-nome={b.nome}
+                    >
                        <td className="bk-col-nome">
                         <FiFileText className="bk-file-icon" />
                         <span>{b.nome}</span>
+                        {b.nome === backupDestaque && <span className="bk-badge-novo">Novo</span>}
                        </td>
                        <td className="bk-col-type">
                          {b.tipo === "recuperacao" ? (
@@ -408,13 +423,13 @@ export default function Backups() {
               <strong>{formatNum(restoreSucesso.total)}</strong> registros restaurados.
             </p>
             {restoreSucesso.seguranca && (
-              <p className="bk-restore-warning">
-                Um backup de segurança do estado anterior foi salvo como{" "}
-                <strong>{restoreSucesso.seguranca}</strong>.
-              </p>
+              <>
+                <p>Um backup de segurança do estado anterior foi salvo como:</p>
+                <div className="bk-restore-filename">{restoreSucesso.seguranca}</div>
+              </>
             )}
             <p className="bk-restore-warning">
-              Por segurança, sessões ativas podem ser encerradas. Se o sistema pedir login, entre novamente.
+              <span>Por segurança, sessões ativas podem ser encerradas. Se o sistema pedir login, entre novamente.</span>
             </p>
             <div className="bk-modal-actions">
               <button

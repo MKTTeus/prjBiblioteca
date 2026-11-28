@@ -520,3 +520,32 @@
   white-space: nowrap;
   display: block;
 }
+
+/* Backup recém-criado em destaque */
+.bk-row--novo td {
+  background: #ecfdf5 !important;
+  animation: bk-destaque 1.6s ease-in-out infinite;
+}
+.bk-row--novo td:first-child { box-shadow: inset 4px 0 0 #16a34a; }
+.bk-col-nome .bk-badge-novo {
+  display: inline-block;
+  max-width: none;
+  overflow: visible;
+  margin-top: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #16a34a;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  white-space: nowrap;
+}
+@keyframes bk-destaque {
+  0%, 100% { background: #ecfdf5; }
+  50%      { background: #bbf7d0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bk-row--novo td { animation: none; }
+}
