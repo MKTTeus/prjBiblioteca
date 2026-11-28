@@ -17,8 +17,10 @@ from core import buscar_todos, get_admin, utc_now, verify_password
 from database import supabase
 from rpc import executar_rpc
 import hmac
+import logging
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 CRON_SECRET = os.getenv("CRON_SECRET")
 BACKUP_BUCKET = "backups"
@@ -496,11 +498,20 @@ def backup_restaurar(body: RestaurarRequest, admin=Depends(get_admin)):
         ).execute()
         restauradas = resp.data or {}
     except Exception as e:
-        print("Erro na restauração (revertida automaticamente pelo Postgres):", 'falha de operacao')
+        codigo = str(getattr(e, "code", "") or "")
+        mensagem = str(getattr(e, "message", "") or "")
+        # Log técnico para diagnóstico (Vercel Logs); não contém dados do backup.
+        logger.error("Restauração revertida pelo Postgres code=%s type=%s message=%s details=%s hint=%s",
+                     codigo, type(e).__name__, mensagem[:300],
+                     str(getattr(e, "details", "") or "")[:300], str(getattr(e, "hint", "") or "")[:300])
+        # Mensagens de RAISE EXCEPTION da própria função (P0001) são regras de negócio
+        # em português e seguras para exibir; demais erros mostram só o código.
+        motivo = mensagem if codigo == "P0001" and mensagem else (f"Erro do banco (código {codigo})" if codigo else type(e).__name__)
         return JSONResponse(status_code=500, content={
             "ok": False,
             "arquivo": body.nome_arquivo,
             "erro": "Restauração recusada; os dados foram revertidos",
+            "motivo": motivo,
             "rollback": True,
             "backup_seguranca": nome_seguranca,
         })

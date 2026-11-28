@@ -1,0 +1,1405 @@
+From b958f8b9db627586763f596204f50011b3f12c5d Mon Sep 17 00:00:00 2001
+From: busca-tolerante <noreply@example.com>
+Date: Tue, 13 Oct 2026 16:36:35 +0000
+Subject: [PATCH] =?UTF-8?q?feat(busca):=20pesquisas=20sem=20acentos,=20ord?=
+ =?UTF-8?q?em=20livre=20e=20toler=C3=A2ncia=20a=20erros=20de=20digita?=
+ =?UTF-8?q?=C3=A7=C3=A3o?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- busca.py, busca.js e public.busca_normalizar compartilham a mesma regra e os mesmos casos
+- catalogo_livros ignora acentos/pontuação (migration 20261012120000)
+- catálogo público tenta busca aproximada quando a exata não acha nada e avisa na tela
+- listas do painel, empréstimos, relatórios, autocomplete de usuários e Novi usam a busca compartilhada
+---
+ docs/REGRAS_E_FLUXOS.md                       |  10 ++
+ src/backend/busca.py                          |  97 +++++++++++++
+ src/backend/novi_data.py                      |  20 ++-
+ src/backend/routers/livros.py                 |  69 +++++++---
+ src/backend/routers/relatorios.py             |  34 ++---
+ src/backend/tests/test_busca.py               |  86 ++++++++++++
+ src/backend/tests/test_busca_livros.py        | 128 ++++++++++++++++++
+ src/backend/tests/test_reports.py             |  21 +++
+ src/pages/Admin/Biblioteca/Biblioteca.jsx     |   9 +-
+ src/pages/Admin/CadastroAdmins/Admin.jsx      |   6 +-
+ src/pages/Admin/CadastroAlunos/Aluno.jsx      |  16 +--
+ .../Admin/CadastroComunidade/Comunidade.jsx   |  10 +-
+ .../Admin/CadastroLivros/CadastroLivros.jsx   |  24 ++--
+ .../CadastrosAuxiliares/SimpleTaxonomyTab.jsx |   5 +-
+ .../CadastrosAuxiliares/tabs/AutoresTab.jsx   |   5 +-
+ .../Emprestimos/SolicitacoesEmprestimo.jsx    |  26 ++--
+ .../Admin/Emprestimos/utils.busca.test.js     |  43 ++++++
+ src/pages/Admin/Emprestimos/utils.jsx         |  35 ++---
+ src/pages/user/Biblioteca/Biblioteca.jsx      |   7 +
+ src/pages/user/Biblioteca/Biblioteca.test.jsx |  14 ++
+ src/pages/user/UserArea.css                   |   8 ++
+ src/utils/busca.js                            | 100 ++++++++++++++
+ src/utils/busca.test.js                       |  39 ++++++
+ src/utils/buscaCasos.json                     |  36 +++++
+ .../20261012120000_busca_sem_acentos.sql      | 108 +++++++++++++++
+ 25 files changed, 816 insertions(+), 140 deletions(-)
+ create mode 100644 src/backend/busca.py
+ create mode 100644 src/backend/tests/test_busca.py
+ create mode 100644 src/backend/tests/test_busca_livros.py
+ create mode 100644 src/pages/Admin/Emprestimos/utils.busca.test.js
+ create mode 100644 src/utils/busca.js
+ create mode 100644 src/utils/busca.test.js
+ create mode 100644 src/utils/buscaCasos.json
+ create mode 100644 supabase/migrations/20261012120000_busca_sem_acentos.sql
+
+diff --git a/docs/REGRAS_E_FLUXOS.md b/docs/REGRAS_E_FLUXOS.md
+index 062d03d..c8d3964 100644
+--- a/docs/REGRAS_E_FLUXOS.md
++++ b/docs/REGRAS_E_FLUXOS.md
+@@ -45,3 +45,13 @@ stateDiagram-v2
+ ## Notificações e falhas
+ 
+ E-mails são enfileirados no banco e enviados por processo autenticado. O job de circulação processa prazos e fila; `CRON_SECRET` protege o endpoint. Agendamentos podem atrasar; uma mensagem de e-mail não prova por si só o estado atual da reserva. Em falha de rede ou erro 5xx, consulte o estado da solicitação antes de reenviar a operação. Clientes podem enviar `Idempotency-Key` nas criações para evitar duplicação após repetição.
++
++## Busca
++
++Todas as pesquisas de texto (catálogo, listas do painel, empréstimos, relatórios e Novi) seguem a mesma regra, implementada em `src/backend/busca.py`, `src/utils/busca.js` e na função SQL `public.busca_normalizar`:
++
++- **Busca exata:** ignora acentos, maiúsculas e pontuação, e exige que todas as palavras digitadas apareçam no texto, em qualquer ordem e em qualquer campo pesquisável. Códigos como tombo, RA e CPF são comparados sem pontuação (`t001` encontra `T-001`).
++- **Busca aproximada:** só roda quando a exata não encontra nada. Tolera uma ou duas letras trocadas, faltando ou invertidas. Números, códigos e palavras com menos de quatro letras nunca usam a aproximada. No catálogo público a API devolve `aproximado: true` e a tela avisa que os resultados são parecidos com o que foi digitado.
++
++Alterar a normalização exige ajustar os três pontos juntos. Os casos de `src/utils/buscaCasos.json` são testados em Jest e pytest e servem de referência para conferir a função SQL.
++
+diff --git a/src/backend/busca.py b/src/backend/busca.py
+new file mode 100644
+index 0000000..76eb916
+--- /dev/null
++++ b/src/backend/busca.py
+@@ -0,0 +1,97 @@
++"""Busca tolerante a acentos, caixa, pontuação e pequenos erros de digitação.
++
++A regra de normalização é a mesma da função SQL ``public.busca_normalizar`` e do
++utilitário ``src/utils/busca.js``: qualquer ajuste aqui deve ser espelhado lá.
++
++Como a busca decide:
++1. Exata: todas as palavras digitadas (em qualquer ordem) precisam aparecer no texto,
++   ignorando acentos, maiúsculas e pontuação.
++2. Aproximada: só quando a busca exata não encontra nada, aceita palavras com até
++   um ou dois caracteres trocados, faltando ou invertidos. Números e códigos (RA, CPF,
++   tombo) nunca usam a busca aproximada, e palavras curtas também não.
++"""
++
++import re
++import unicodedata
++from typing import Callable, Iterable, TypeVar
++
++T = TypeVar("T")
++
++
++def normalizar(valor: object) -> str:
++    """Minúsculas, sem acentos nem pontuação, com espaços simplificados."""
++    texto = unicodedata.normalize("NFD", str(valor if valor is not None else ""))
++    texto = "".join(c for c in texto if not unicodedata.category(c).startswith("M")).casefold()
++    texto = "".join(c for c in texto if c.isalnum() or c.isspace())
++    return re.sub(r"\s+", " ", texto).strip()
++
++
++def tokens(termo: object) -> list[str]:
++    return [t for t in normalizar(termo).split(" ") if t]
++
++
++def _limite_erros(tamanho: int) -> int:
++    return 0 if tamanho < 4 else 1 if tamanho <= 8 else 2
++
++
++def _distancia(a: str, b: str, limite: int) -> int:
++    """Distância de Damerau-Levenshtein (com transposição) limitada: devolve
++    ``limite + 1`` assim que ultrapassa o máximo aceito."""
++    if abs(len(a) - len(b)) > limite:
++        return limite + 1
++    anterior2: list[int] | None = None
++    anterior = list(range(len(b) + 1))
++    for i, ca in enumerate(a, 1):
++        atual = [i] + [0] * len(b)
++        for j, cb in enumerate(b, 1):
++            custo = 0 if ca == cb else 1
++            atual[j] = min(anterior[j] + 1, atual[j - 1] + 1, anterior[j - 1] + custo)
++            if anterior2 is not None and i > 1 and j > 1 and ca == b[j - 2] and a[i - 2] == cb:
++                atual[j] = min(atual[j], anterior2[j - 2] + 1)
++        if min(atual) > limite:
++            return limite + 1
++        anterior2, anterior = anterior, atual
++    return anterior[-1]
++
++
++def _palavra_semelhante(token: str, palavra: str) -> bool:
++    limite = _limite_erros(len(token))
++    if not limite or not token.isalpha():
++        return False
++    # Compara com a palavra inteira e com o começo dela, para quem ainda está digitando.
++    return (_distancia(token, palavra, limite) <= limite
++            or _distancia(token, palavra[:len(token)], limite) <= limite)
++
++
++def _corresponde_exato(texto_norm: str, partes: list[str]) -> bool:
++    return all(p in texto_norm for p in partes)
++
++
++def _corresponde_aproximado(texto_norm: str, partes: list[str]) -> bool:
++    palavras = texto_norm.split(" ")
++    return all(p in texto_norm or any(_palavra_semelhante(p, w) for w in palavras) for p in partes)
++
++
++def corresponde(texto: object, termo: object, aproximado: bool = False) -> bool:
++    partes = tokens(termo)
++    if not partes:
++        return True
++    texto_norm = normalizar(texto)
++    return _corresponde_aproximado(texto_norm, partes) if aproximado else _corresponde_exato(texto_norm, partes)
++
++
++def filtrar(itens: Iterable[T], termo: object, textos: Callable[[T], Iterable[object]],
++            permitir_aproximado: bool = True) -> tuple[list[T], bool]:
++    """Filtra ``itens`` pelo ``termo``. Devolve ``(resultado, aproximado)``, sendo
++    ``aproximado`` verdadeiro quando só a busca tolerante a erros encontrou algo.
++    Com ``permitir_aproximado=False`` só a busca exata é feita."""
++    itens = list(itens)
++    partes = tokens(termo)
++    if not partes:
++        return itens, False
++    preparados = [(item, normalizar(" ".join(str(t) for t in textos(item) if t is not None))) for item in itens]
++    exatos = [item for item, texto in preparados if _corresponde_exato(texto, partes)]
++    if exatos or not permitir_aproximado:
++        return exatos, False
++    aproximados = [item for item, texto in preparados if _corresponde_aproximado(texto, partes)]
++    return aproximados, bool(aproximados)
+diff --git a/src/backend/novi_data.py b/src/backend/novi_data.py
+index 524105b..73094c9 100644
+--- a/src/backend/novi_data.py
++++ b/src/backend/novi_data.py
+@@ -5,8 +5,8 @@ entregue ao modelo: selecionamos colunas e formatamos a resposta aqui.
+ """
+ 
+ import re
+-import unicodedata
+ 
++import busca
+ from core import business_today
+ from database import supabase
+ 
+@@ -56,14 +56,10 @@ def _texto_publico(value) -> str:
+     return re.sub(r"[\\*`_\[\]<>]", "", value)
+ 
+ 
+-def _normalizar(value: str) -> str:
+-    return "".join(char for char in unicodedata.normalize("NFKD", value.casefold())
+-                   if not unicodedata.combining(char))
+-
+-
+ def _buscar_titulos(term: str, columns: str, limit: int) -> tuple[list[dict], int]:
+-    """Busca primeiro no banco; se não houver resultado, tenta equivalência de
+-    acentos no catálogo paginado. Nunca retorna uma contagem parcial."""
++    """Busca primeiro no banco (rápida); se não houver resultado, compara no catálogo
++    paginado ignorando acentos/ordem das palavras e tolerando erros de digitação.
++    Nunca retorna uma contagem parcial."""
+     result = (supabase.table("Livro").select(columns, count="exact")
+               .ilike("livTitulo", f"%{term}%").order("livTitulo").limit(limit).execute())
+     if result.data:
+@@ -71,15 +67,15 @@ def _buscar_titulos(term: str, columns: str, limit: int) -> tuple[list[dict], in
+             raise RuntimeError("Contagem de títulos indisponível")
+         return result.data, int(result.count)
+ 
+-    matches = []
+-    needle = _normalizar(term)
++    catalogo = []
+     page_size = 500
+     for start in range(0, MAX_LINHAS_CATALOGO, page_size):
+         page = (supabase.table("Livro").select(columns).order("livTitulo")
+                 .range(start, start + page_size - 1).execute().data or [])
+-        matches.extend(row for row in page if needle in _normalizar(str(row.get("livTitulo") or "")))
++        catalogo.extend(page)
+         if len(page) < page_size:
+-            return matches[:limit], len(matches)
++            achados, _ = busca.filtrar(catalogo, term, lambda row: [row.get("livTitulo")])
++            return achados[:limit], len(achados)
+     raise RuntimeError("Catálogo excede limite da busca sem acentos")
+ 
+ 
+diff --git a/src/backend/routers/livros.py b/src/backend/routers/livros.py
+index 256c542..8a1ec55 100644
+--- a/src/backend/routers/livros.py
++++ b/src/backend/routers/livros.py
+@@ -3,6 +3,7 @@ import json
+ import logging
+ from time import monotonic
+ 
++import busca
+ from core import consultar_completo, consultar_lote
+ from fastapi import APIRouter, Depends, HTTPException, Query, Request
+ 
+@@ -290,10 +291,31 @@ def listar_catalogo_paginado(
+     page: int = Query(1, ge=1),
+     per_page: int = Query(20, ge=1, le=40),
+ ):
+-    return executar_rpc('catalogo_livros', {
++    resultado = executar_rpc('catalogo_livros', {
+         'p_busca': q, 'p_pagina': page, 'p_por_pagina': per_page,
+         'p_incluir_inativos': False, 'p_incluir_sem_exemplares': False,
+     })
++    termo = (q or "").strip()
++    if termo and not (resultado or {}).get('total'):
++        return _catalogo_aproximado(termo, page, per_page) or resultado
++    return resultado
++
++
++def _catalogo_aproximado(termo: str, page: int, per_page: int) -> dict | None:
++    """Quando a busca exata (já sem acentos) não acha nada, tenta tolerar erros de
++    digitação sobre o catálogo ativo. Só roda nesse caso, então o custo é raro."""
++    todos = executar_rpc('catalogo_livros', {
++        'p_busca': None, 'p_pagina': 1, 'p_por_pagina': 5000,
++        'p_incluir_inativos': False, 'p_incluir_sem_exemplares': False,
++    })
++    achados, aproximado = busca.filtrar(
++        (todos or {}).get('itens') or [], termo,
++        lambda i: [i.get('livTitulo'), i.get('livAutor'), i.get('livGenero')],
++    )
++    if not achados:
++        return None
++    inicio = (page - 1) * per_page
++    return {'itens': achados[inicio:inicio + per_page], 'total': len(achados), 'aproximado': aproximado}
+ 
+ 
+ @router.get("/livros/resumo")
+@@ -318,34 +340,39 @@ def _listar_livros(
+         allowed_ids = None
+ 
+         if q:
+-            q_str = f"%{q}%"
++            # Comparação sem acentos/caixa/pontuação feita aqui (o PostgREST só tem ILIKE).
++            # Tombos só são lidos quando a busca tem número, que é quando faz sentido.
++            procura_codigo = any(c.isdigit() for c in q)
++
++            def carregar_titulos():
++                return consultar_completo(lambda: supabase.table('Livro').select('idLivro,livTitulo'), 'Livro').data or []
++
++            def carregar_autores():
++                return consultar_completo(lambda: supabase.table('Autor').select('idAutor,autNome'), 'Autor').data or []
+ 
+-            def buscar_por_titulo():
+-                return consultar_completo(lambda: supabase.table('Livro').select('idLivro').ilike('livTitulo', q_str), 'Livro')
++            def carregar_tombos():
++                if not procura_codigo:
++                    return []
++                return consultar_completo(lambda: supabase.table('Exemplar').select('idLivro,exeLivTombo'), 'Exemplar').data or []
+ 
+-            def buscar_por_tombo():
+-                return consultar_completo(lambda: supabase.table('Exemplar').select('idLivro').ilike('exeLivTombo', q_str), 'Exemplar')
++            titulos, autores, tombos = executar_em_paralelo(carregar_titulos, carregar_autores, carregar_tombos)
+ 
+-            def buscar_por_autor():
+-                # Passo interno em 2 etapas (autor → LivroAutor), mas essa
+-                # cadeia inteira roda em paralelo com as outras duas buscas.
+-                autores = consultar_completo(lambda: supabase.table('Autor').select('idAutor').ilike('autNome', q_str), 'Autor').data or []
+-                if not autores:
++            def ids_por_autor(autores_achados):
++                if not autores_achados:
+                     return []
+-                autor_ids = [a["idAutor"] for a in autores]
++                autor_ids = [a["idAutor"] for a in autores_achados]
+                 la = consultar_lote(lambda ids_lote: supabase.table('LivroAutor').select('idLivro').in_('idAutor', ids_lote), 'LivroAutor', autor_ids).data or []
+                 return [r["idLivro"] for r in la]
+ 
+-            resp_titulo, resp_tombo, ids_por_autor = executar_em_paralelo(
+-                buscar_por_titulo, buscar_por_tombo, buscar_por_autor
+-            )
+-
+-            ids = set()
+-            ids.update(l["idLivro"] for l in (resp_titulo.data or []))
+-            ids.update(e["idLivro"] for e in (resp_tombo.data or []))
+-            ids.update(ids_por_autor)
++            def resolver(permitir_aproximado):
++                por_titulo, _ = busca.filtrar(titulos, q, lambda l: [l.get('livTitulo')], permitir_aproximado)
++                por_autor, _ = busca.filtrar(autores, q, lambda a: [a.get('autNome')], permitir_aproximado)
++                por_tombo, _ = busca.filtrar(tombos, q, lambda e: [e.get('exeLivTombo')], False)
++                encontrados = {l["idLivro"] for l in por_titulo} | {e["idLivro"] for e in por_tombo}
++                return encontrados | set(ids_por_autor(por_autor))
+ 
+-            allowed_ids = ids
++            # Exata primeiro; só se nada for encontrado tolera erros de digitação.
++            allowed_ids = resolver(False) or resolver(True)
+ 
+         if categoria and categoria != "todas":
+             try:
+diff --git a/src/backend/routers/relatorios.py b/src/backend/routers/relatorios.py
+index 6986335..55155cc 100644
+--- a/src/backend/routers/relatorios.py
++++ b/src/backend/routers/relatorios.py
+@@ -1,3 +1,4 @@
++import busca
+ from core import consultar_completo, consultar_lote
+ from typing import Optional, Literal
+ from datetime import date
+@@ -39,8 +40,9 @@ def _buscar_itens_emprestimos(dataInicio=None,dataFim=None,tipoUsuario='todos',t
+         (not anoLetivo or (i.get('movAnoLetivo') or str(i.get('dataEmprestimo',''))[:4]) in (anoLetivo,str(anoLetivo))) and
+         (not status or status=='todos' or i['status']==status) and
+         (not idLivro or i.get('idLivro')==idLivro) and
+-        (not finalidade or i.get('movFinalidade')==finalidade) and
+-        (not q or q.casefold() in ' '.join(str(i.get(k) or '') for k in ('usuario','titulo','codigo','isbn')).casefold())]
++        (not finalidade or i.get('movFinalidade')==finalidade)]
++    if q:
++        itens, _ = busca.filtrar(itens, q, lambda i: [i.get(k) for k in ('usuario','titulo','codigo','isbn')])
+     return sorted(itens,key=lambda i:(i.get('dataEmprestimo') or '',i['idExemplar']),reverse=True)
+ 
+ 
+@@ -148,9 +150,8 @@ def relatorio_gestao(
+         idUsuario=idUsuario, idAdminProfessor=idAdminProfessor, finalidade=finalidade)
+     try:
+         itens, notas = montar_gestao(tipo, filtros, _buscar_itens_emprestimos)
+-        termos = texto(q).split()
+-        if termos:
+-            itens = [i for i in itens if all(t in texto(' '.join(str(v) for v in i.values() if v is not None)) for t in termos)]
++        if q:
++            itens, _ = busca.filtrar(itens, q, lambda i: [v for v in i.values() if v is not None])
+         if status:
+             itens = [i for i in itens if texto(i.get('status') or i.get('situacao')) == texto(status)]
+         if participacao != 'todos' and tipo in ('livros','leitores','autores','turmas'):
+@@ -274,18 +275,17 @@ def relatorio_usuarios_busca(
+         if len(termo) < 2:
+             return {"itens": []}
+ 
+-        resp = (
+-            supabase.table("Usuario")
+-            .select("idUsuario, usuNome, usuTipo, usuTurma, usuSerie")
+-            .eq("usuExcluido", False)
+-            .ilike("usuNome", f"%{termo}%")
+-            .order("usuNome")
+-            .limit(15)
+-            .execute()
+-        )
+-        professores = supabase.table('Administrador').select('idAdmin,admNome').eq('admProfessor',True).ilike('admNome',f'%{termo}%').order('admNome').limit(15).execute()
+-        itens = (resp.data or []) + [{'idAdminProfessor':p['idAdmin'],'usuNome':p['admNome'],'usuTipo':'Professor'} for p in professores.data or []]
+-        return {"itens": sorted(itens,key=lambda i:i['usuNome'].casefold())[:20]}
++        # O PostgREST só oferece ILIKE (sensível a acentos): carrega os nomes e compara aqui.
++        usuarios = consultar_completo(
++            lambda: supabase.table("Usuario").select("idUsuario, usuNome, usuTipo, usuTurma, usuSerie")
++            .eq("usuExcluido", False), "Usuario").data or []
++        professores = consultar_completo(
++            lambda: supabase.table("Administrador").select("idAdmin,admNome").eq("admProfessor", True),
++            "Administrador").data or []
++        itens = usuarios + [{"idAdminProfessor": p["idAdmin"], "usuNome": p["admNome"], "usuTipo": "Professor"}
++                            for p in professores]
++        achados, _ = busca.filtrar(itens, termo, lambda i: [i.get("usuNome")])
++        return {"itens": sorted(achados, key=lambda i: busca.normalizar(i["usuNome"]))[:20]}
+     except Exception as e:
+         raise HTTPException(503,'Serviço temporariamente indisponível') from e
+ 
+diff --git a/src/backend/tests/test_busca.py b/src/backend/tests/test_busca.py
+new file mode 100644
+index 0000000..ffb901e
+--- /dev/null
++++ b/src/backend/tests/test_busca.py
+@@ -0,0 +1,86 @@
++from pathlib import Path
++import sys
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++import json
++
++import pytest
++
++import busca
++
++CASOS = json.loads((Path(__file__).resolve().parents[2] / "utils" / "buscaCasos.json").read_text(encoding="utf-8"))
++
++
++def test_normalizar_ignora_acentos_caixa_e_pontuacao():
++    assert busca.normalizar("  João   D'Ávila-Çã!  ") == "joao davilaca"
++    assert busca.normalizar("123.456.789-09") == "12345678909"
++    assert busca.normalizar(None) == ""
++
++
++def test_acentos_e_cedilha_nao_impedem_encontrar():
++    livros = ["A Hora da Estrela", "Memórias Póstumas de Brás Cubas", "O Pequeno Príncipe"]
++    for digitado, esperado in (("memorias postumas", 1), ("MEMÓRIAS", 1), ("principe", 2), ("estrêla", 0), ("bras", 1)):
++        achados, aproximado = busca.filtrar(livros, digitado, lambda t: [t])
++        assert achados == [livros[esperado]] and not aproximado, digitado
++
++
++def test_palavras_em_qualquer_ordem_e_entre_campos():
++    itens = [{"nome": "Maria Souza", "turma": "7A"}, {"nome": "Mario Souza", "turma": "8B"}]
++    achados, _ = busca.filtrar(itens, "souza 7a", lambda i: [i["nome"], i["turma"]])
++    assert achados == [itens[0]]
++
++
++def test_codigos_ignoram_pontuacao():
++    itens = ["T-001", "T-002"]
++    assert busca.filtrar(itens, "t001", lambda t: [t])[0] == ["T-001"]
++    assert busca.filtrar(["123.456.789-09"], "123456", lambda t: [t])[0] == ["123.456.789-09"]
++
++
++def test_erro_de_digitacao_so_entra_quando_nao_ha_resultado_exato():
++    livros = ["Dom Casmurro", "Harry Potter e a Pedra Filosofal"]
++    for digitado, esperado in (("casmuro", 0), ("potter harri", 1), ("filosofl", 1), ("hary poter", 1)):
++        achados, aproximado = busca.filtrar(livros, digitado, lambda t: [t])
++        assert achados == [livros[esperado]] and aproximado, digitado
++    # ordem diferente é busca exata, não aproximada
++    assert busca.filtrar(livros, "casmurro dom", lambda t: [t]) == ([livros[0]], False)
++    # transposição de letras
++    assert busca.filtrar(livros, "casmrurro", lambda t: [t])[0] == [livros[0]]
++
++
++def test_aproximada_nao_polui_quando_existe_resultado_exato():
++    nomes = ["Maria Silva", "Mario Silva"]
++    achados, aproximado = busca.filtrar(nomes, "maria", lambda t: [t])
++    assert achados == ["Maria Silva"] and not aproximado
++
++
++def test_numeros_palavras_curtas_e_termos_distantes_nao_viram_aproximados():
++    assert busca.filtrar(["RA 12345"], "12346", lambda t: [t]) == ([], False)
++    assert busca.filtrar(["Ana Lima"], "anu", lambda t: [t]) == ([], False)
++    assert busca.filtrar(["Dom Casmurro"], "xadrez", lambda t: [t]) == ([], False)
++
++
++def test_termo_vazio_devolve_tudo_sem_marcar_aproximado():
++    assert busca.filtrar(["a", "b"], "  ", lambda t: [t]) == (["a", "b"], False)
++    assert busca.corresponde("qualquer", "") is True
++
++
++def test_distancia_respeita_o_limite():
++    assert busca._distancia("casmurro", "casmuro", 1) == 1
++    assert busca._distancia("abcd", "badc", 2) == 2
++    assert busca._distancia("abcdef", "uvwxyz", 1) == 2
++
++
++@pytest.mark.parametrize("entrada,saida", CASOS["normalizar"])
++def test_normalizacao_igual_ao_frontend_e_ao_sql(entrada, saida):
++    assert busca.normalizar(entrada) == saida
++
++
++@pytest.mark.parametrize("texto,termo,esperado", CASOS["exata"])
++def test_casos_compartilhados_busca_exata(texto, termo, esperado):
++    assert busca.corresponde(texto, termo) is esperado
++
++
++@pytest.mark.parametrize("texto,termo,esperado", CASOS["aproximada"])
++def test_casos_compartilhados_busca_aproximada(texto, termo, esperado):
++    assert busca.corresponde(texto, termo, aproximado=True) is esperado
+diff --git a/src/backend/tests/test_busca_livros.py b/src/backend/tests/test_busca_livros.py
+new file mode 100644
+index 0000000..4ce6ce5
+--- /dev/null
++++ b/src/backend/tests/test_busca_livros.py
+@@ -0,0 +1,128 @@
++from types import SimpleNamespace
++from pathlib import Path
++import sys
++
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++from routers import livros
++
++
++class Query:
++    def __init__(self, rows):
++        self.rows = list(rows)
++
++    def select(self, *args, **kwargs): return self
++    def order(self, *args): return self
++    def eq(self, key, value):
++        self.rows = [r for r in self.rows if r.get(key) == value]
++        return self
++    def in_(self, key, values):
++        self.rows = [r for r in self.rows if r.get(key) in values]
++        return self
++    def range(self, start, end):
++        self.rows = self.rows[start:end + 1]
++        return self
++    def execute(self): return SimpleNamespace(data=self.rows, count=len(self.rows))
++
++
++def acervo(monkeypatch):
++    tabelas = {
++        "Livro": [{"idLivro": i, "livTitulo": t, "livAtivo": True} for i, t in (
++            (1, "Memórias Póstumas de Brás Cubas"), (2, "O Pequeno Príncipe"),
++            (3, "Dom Casmurro"), (4, "Coração das Trevas"))],
++        "Autor": [{"idAutor": 10, "autNome": "Machado de Assis"}, {"idAutor": 11, "autNome": "Antoine de Saint-Exupéry"}],
++        "LivroAutor": [{"idLivro": 1, "idAutor": 10}, {"idLivro": 3, "idAutor": 10}, {"idLivro": 2, "idAutor": 11}],
++        "Exemplar": [{"idLivro": 1, "exeLivTombo": "T-001"}, {"idLivro": 2, "exeLivTombo": "T-002"},
++                     {"idLivro": 3, "exeLivTombo": "T-003"}, {"idLivro": 4, "exeLivTombo": "T-004"}],
++    }
++    chamadas = []
++    def tabela(nome):
++        chamadas.append(nome)
++        return Query(tabelas[nome])
++    monkeypatch.setattr(livros, "supabase", SimpleNamespace(table=tabela))
++    monkeypatch.setattr(livros, "enriquecer_livros", lambda rows: rows)
++    return chamadas
++
++
++def ids(**kwargs):
++    return sorted(b["idLivro"] for b in livros._listar_livros(**kwargs))
++
++
++def test_busca_ignora_acentos_caixa_e_pontuacao(monkeypatch):
++    acervo(monkeypatch)
++    assert ids(q="memorias postumas") == [1]
++    assert ids(q="PRÍNCIPE") == [2]
++    assert ids(q="coracao trevas") == [4]
++    assert ids(q="saint exupery") == [2]      # por autor, sem acento nem hífen
++    assert ids(q="machado") == [1, 3]
++
++
++def test_busca_por_tombo_ignora_hifen_e_so_le_tombos_quando_ha_numero(monkeypatch):
++    chamadas = acervo(monkeypatch)
++    assert ids(q="t003") == [3]
++    assert ids(q="T-002") == [2]
++    leituras_codigo = chamadas.count("Exemplar")
++    chamadas.clear()
++    assert ids(q="casmurro") == [3]
++    # busca por texto dispensa a leitura de todos os tombos (as demais leituras de
++    # Exemplar são das contagens de cada livro, que acontecem nos dois casos)
++    assert chamadas.count("Exemplar") < leituras_codigo / 2
++
++
++def test_erro_de_digitacao_so_e_tolerado_sem_resultado_exato(monkeypatch):
++    acervo(monkeypatch)
++    assert ids(q="casmuro") == [3]
++    assert ids(q="pricipe") == [2]
++    assert ids(q="xadrez") == []
++    # com resultado exato, o aproximado não polui a lista
++    assert ids(q="dom") == [3]
++
++
++def catalogo_api(monkeypatch, itens):
++    app = FastAPI()
++    app.include_router(livros.router)
++    chamadas = []
++    def rpc(nome, params):
++        chamadas.append(params)
++        busca = (params.get("p_busca") or "").strip()
++        if busca:  # o SQL só acha correspondência exata (já sem acentos)
++            achados = [i for i in itens if busca.casefold() in i["livTitulo"].casefold()]
++        else:
++            achados = list(itens)
++        inicio = (params["p_pagina"] - 1) * params["p_por_pagina"]
++        return {"itens": achados[inicio:inicio + params["p_por_pagina"]], "total": len(achados)}
++    monkeypatch.setattr(livros, "executar_rpc", rpc)
++    return TestClient(app), chamadas
++
++
++ITENS = [{"idLivro": 1, "livTitulo": "Dom Casmurro", "livAutor": "Machado de Assis", "livGenero": "Romance"},
++         {"idLivro": 2, "livTitulo": "O Pequeno Príncipe", "livAutor": "Antoine de Saint-Exupéry", "livGenero": "Fábula"}]
++
++
++def test_catalogo_com_resultado_exato_nao_aciona_busca_aproximada(monkeypatch):
++    api, chamadas = catalogo_api(monkeypatch, ITENS)
++    resposta = api.get("/livros/catalogo", params={"q": "casmurro"}).json()
++    assert [i["idLivro"] for i in resposta["itens"]] == [1] and "aproximado" not in resposta
++    assert len(chamadas) == 1
++
++
++def test_catalogo_sem_resultado_exato_tenta_erro_de_digitacao_e_sinaliza(monkeypatch):
++    api, chamadas = catalogo_api(monkeypatch, ITENS)
++    resposta = api.get("/livros/catalogo", params={"q": "casmuro"}).json()
++    assert [i["idLivro"] for i in resposta["itens"]] == [1]
++    assert resposta["total"] == 1 and resposta["aproximado"] is True
++    assert chamadas[1]["p_busca"] is None  # segunda leitura traz o catálogo para comparar
++
++
++def test_catalogo_sem_nenhuma_correspondencia_mantem_resposta_vazia(monkeypatch):
++    api, _ = catalogo_api(monkeypatch, ITENS)
++    resposta = api.get("/livros/catalogo", params={"q": "xadrez"}).json()
++    assert resposta == {"itens": [], "total": 0}
++
++
++def test_catalogo_sem_busca_nao_faz_segunda_leitura(monkeypatch):
++    api, chamadas = catalogo_api(monkeypatch, ITENS)
++    assert api.get("/livros/catalogo").json()["total"] == 2
++    assert len(chamadas) == 1
+diff --git a/src/backend/tests/test_reports.py b/src/backend/tests/test_reports.py
+index 6c6cff0..36880d6 100644
+--- a/src/backend/tests/test_reports.py
++++ b/src/backend/tests/test_reports.py
+@@ -160,6 +160,27 @@ def test_individual_search_finds_professors_and_keeps_account_type(client):
+     assert rows==[{'idAdminProfessor':1,'usuNome':'Professor','usuTipo':'Professor'}]
+ 
+ 
++def test_individual_search_ignores_accents_and_tolerates_typos(client,dados):
++    dados['Usuario'].append({'idUsuario':5,'usuNome':'João Álvares','usuTipo':'Aluno','usuStatus':True,'usuExcluido':False,'usuSerie':'7º Ano','usuTurma':'B'})
++    for digitado in ('joao alvares','JOÃO','alvares joao','joão álvares'):
++        rows = client.get('/relatorios/usuarios/busca',params={'q':digitado}).json()['itens']
++        assert [r['usuNome'] for r in rows]==['João Álvares'], digitado
++    assert [r['usuNome'] for r in client.get('/relatorios/usuarios/busca?q=alvarez').json()['itens']]==['João Álvares']
++    assert client.get('/relatorios/usuarios/busca?q=a').json()['itens']==[]  # menos de 2 letras
++    assert client.get('/relatorios/usuarios/busca?q=Excluído').json()['itens']==[]  # excluídos não aparecem
++
++
++def test_individual_search_never_returns_account_secrets(client):
++    body = client.get('/relatorios/usuarios/busca?q=Professor').text
++    assert 'SEGREDO' not in body and 'admSenha' not in body
++
++
++def test_loan_report_filter_ignores_accents(client):
++    todos = client.get('/relatorios/emprestimos').json()['itens']
++    achados = client.get('/relatorios/emprestimos?q=arvore').json()['itens']
++    assert 0 < len(achados) <= len(todos) and all('Árvore' in i['titulo'] for i in achados)
++
++
+ def test_grouped_collection_accounts_for_deactivated_copies(client):
+     result = client.get('/relatorios/acervo?agrupador=ano_publicacao').json()
+     assert result['resumo']['totalExemplares']==3
+diff --git a/src/pages/Admin/Biblioteca/Biblioteca.jsx b/src/pages/Admin/Biblioteca/Biblioteca.jsx
+index 4c3ccaf..ae22003 100644
+--- a/src/pages/Admin/Biblioteca/Biblioteca.jsx
++++ b/src/pages/Admin/Biblioteca/Biblioteca.jsx
+@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
+ import "./Biblioteca.css";
+ import { getBooks, getBook } from "../../../services/api";
+ import BookInfoModal from "../CadastroLivros/components/BookInfo/BookInfoModal";
++import { filtrarPorBusca } from "../../../utils/busca";
+ 
+ function Biblioteca() {
+   const [books, setBooks] = useState([]);
+@@ -23,13 +24,7 @@ function Biblioteca() {
+   }, []);
+ 
+   useEffect(() => {
+-    const result = books.filter(
+-      (b) =>
+-        (b.livTitulo || "").toLowerCase().includes(search.toLowerCase()) ||
+-        (b.livAutor || "").toLowerCase().includes(search.toLowerCase())
+-    );
+-
+-    setFiltered(result);
++    setFiltered(filtrarPorBusca(books, search, (b) => [b.livTitulo, b.livAutor]));
+   }, [search, books]);
+ 
+   async function abrirInfo(book) {
+diff --git a/src/pages/Admin/CadastroAdmins/Admin.jsx b/src/pages/Admin/CadastroAdmins/Admin.jsx
+index 39688f7..f99b43e 100644
+--- a/src/pages/Admin/CadastroAdmins/Admin.jsx
++++ b/src/pages/Admin/CadastroAdmins/Admin.jsx
+@@ -11,6 +11,7 @@ import SearchBar from "./components/SearchBar";
+ import AdminModal from "./components/AdminModal";
+ import StatsCard from "../../../components/StatsCard/StatsCard";
+ import { getErrorMessage } from "../../../utils/apiError";
++import { filtrarPorBusca } from "../../../utils/busca";
+ 
+ 
+ const EMPTY_ADMIN = {
+@@ -297,10 +298,7 @@ export default function Admin() {
+   const totalAdmins = admins.length;
+   const adminsAtivos = admins.filter((a) => a.status === "Ativo").length;
+   const adminsInativos = admins.filter((a) => a.status === "Inativo").length;
+-  const adminsFiltrados = admins.filter((admin) => {
+-    const termo = pesquisa.toLowerCase();
+-    return admin.nome.toLowerCase().includes(termo) || admin.email.toLowerCase().includes(termo);
+-  });
++  const adminsFiltrados = filtrarPorBusca(admins, pesquisa, (admin) => [admin.nome, admin.email]);
+ 
+   const { paginaAtual, totalPaginas, paginaItens, irParaPagina } = usePagination(adminsFiltrados);
+ 
+diff --git a/src/pages/Admin/CadastroAlunos/Aluno.jsx b/src/pages/Admin/CadastroAlunos/Aluno.jsx
+index e455532..d2809ab 100644
+--- a/src/pages/Admin/CadastroAlunos/Aluno.jsx
++++ b/src/pages/Admin/CadastroAlunos/Aluno.jsx
+@@ -14,6 +14,7 @@ import ImportarModal from "../../../components/ImportarModal/ImportarModal";
+ import { importarAlunos } from "../../../services/api";
+ import { reativarAluno } from "../../../services/api";
+ import { getErrorMessage } from "../../../utils/apiError";
++import { filtrarPorBusca } from "../../../utils/busca";
+ 
+ const EMPTY_ALUNO = {
+   nome: "",
+@@ -436,16 +437,11 @@ const handleSalvar = async () => {
+   const alunosInativos = alunosNaoFormados.filter((a) => a.status === "Inativo").length;
+   const totalFormados = alunosFormados.length;
+ 
+-  const alunosFiltrados = (verFormados ? alunosFormados : alunosNaoFormados).filter((aluno) => {
+-    const termo = pesquisa.toLowerCase();
+-    return (
+-      aluno.nome.toLowerCase().includes(termo) ||
+-      aluno.email.toLowerCase().includes(termo) ||
+-      aluno.ra.toLowerCase().includes(termo) ||
+-      aluno.serie.toLowerCase().includes(termo) ||
+-      aluno.turma.toLowerCase().includes(termo)
+-    );
+-  });
++  const alunosFiltrados = filtrarPorBusca(
++    verFormados ? alunosFormados : alunosNaoFormados,
++    pesquisa,
++    (aluno) => [aluno.nome, aluno.email, aluno.ra, aluno.serie, aluno.turma]
++  );
+ 
+   const { paginaAtual, totalPaginas, paginaItens, irParaPagina } = usePagination(alunosFiltrados);
+ 
+diff --git a/src/pages/Admin/CadastroComunidade/Comunidade.jsx b/src/pages/Admin/CadastroComunidade/Comunidade.jsx
+index 4b271c7..a5f737f 100644
+--- a/src/pages/Admin/CadastroComunidade/Comunidade.jsx
++++ b/src/pages/Admin/CadastroComunidade/Comunidade.jsx
+@@ -21,6 +21,7 @@ import ImportarModal from "../../../components/ImportarModal/ImportarModal";
+ import { importarComunidade } from "../../../services/api";
+ import { formatarCPF, formatarTelefone, validarCPF } from "../../../utils/masks";
+ import { getErrorMessage } from "../../../utils/apiError";
++import { filtrarPorBusca } from "../../../utils/busca";
+ 
+ const EMPTY_MEMBRO = {
+   nome: "",
+@@ -320,14 +321,7 @@ const handleSalvar = async () => {
+   const membrosAtivos = membros.filter((m) => m.status === "Ativo").length;
+   const membrosInativos = membros.filter((m) => m.status === "Inativo").length;
+   const totalLivros = membros.reduce((acc, membro) => acc + membro.livros, 0);
+-  const membrosFiltrados = membros.filter((membro) => {
+-    const termo = pesquisa.toLowerCase();
+-    return (
+-      membro.nome.toLowerCase().includes(termo) ||
+-      membro.email.toLowerCase().includes(termo) ||
+-      membro.cpf.toLowerCase().includes(termo)
+-    );
+-  });
++  const membrosFiltrados = filtrarPorBusca(membros, pesquisa, (membro) => [membro.nome, membro.email, membro.cpf]);
+ 
+   const { paginaAtual, totalPaginas, paginaItens, irParaPagina } = usePagination(membrosFiltrados);
+ 
+diff --git a/src/pages/Admin/CadastroLivros/CadastroLivros.jsx b/src/pages/Admin/CadastroLivros/CadastroLivros.jsx
+index 1612a6b..facf476 100644
+--- a/src/pages/Admin/CadastroLivros/CadastroLivros.jsx
++++ b/src/pages/Admin/CadastroLivros/CadastroLivros.jsx
+@@ -20,6 +20,7 @@ import { getErrorMessage } from "../../../utils/apiError";
+ import NoticeBanner from "../../../components/NoticeBanner/NoticeBanner";
+ 
+ import "./cadastroLivros.css";
++import { filtrarPorBusca } from "../../../utils/busca";
+ 
+ export default function CadastroLivros() {
+   const { user } = useAuth();
+@@ -43,26 +44,13 @@ export default function CadastroLivros() {
+     exemplares: "todos",
+   });
+ 
+-  const filteredBooks = books.filter((b) => {
++  const livrosPorFiltro = books.filter((b) => {
+     const cadastrados = Number(b.exemplares_cadastrados ?? b.total_exemplares ?? 0);
+     const utilizaveis = Number(b.total_exemplares ?? 0);
+     if (filters.exemplares === "sem" && cadastrados > 0) return false;
+     if (filters.exemplares === "desativados" && (cadastrados === 0 || utilizaveis > 0)) return false;
+     if (filters.exemplares === "pendentes" && utilizaveis > 0) return false;
+     if (filters.exemplares === "com" && utilizaveis === 0) return false;
+-    const q = (filters.q || "").toLowerCase().trim();
+-
+-    if (q) {
+-      const matchTitulo = (b.livTitulo || "").toLowerCase().includes(q);
+-      const matchAutor = (b.livAutor || "").toLowerCase().includes(q);
+-      const matchIsbn = String(b.livISBN || b.exeLivISBN || b.exemplarISBN || "")
+-        .toLowerCase()
+-        .includes(q);
+-      const matchTombo = String(b.tombo || b.idLivro || "").toLowerCase().includes(q);
+-
+-      if (!(matchTitulo || matchAutor || matchIsbn || matchTombo)) return false;
+-    }
+-
+     if (filters.genero && filters.genero !== "todos") {
+       const genId = String(b.idGenero ?? "");
+       if (genId !== String(filters.genero)) return false;
+@@ -77,6 +65,14 @@ export default function CadastroLivros() {
+     return true;
+   });
+ 
++  // Texto digitado: ignora acentos, caixa e pontuação e tolera erros de digitação.
++  const filteredBooks = filtrarPorBusca(livrosPorFiltro, filters.q, (b) => [
++    b.livTitulo,
++    b.livAutor,
++    b.livISBN || b.exeLivISBN || b.exemplarISBN,
++    b.tombo || b.idLivro,
++  ]);
++
+   const pendentes = books.filter((b) => b.livAtivo !== false && Number(b.total_exemplares ?? 0) === 0);
+ 
+   const loadBooks = useCallback(async () => {
+diff --git a/src/pages/Admin/CadastroLivros/components/CadastrosAuxiliares/SimpleTaxonomyTab.jsx b/src/pages/Admin/CadastroLivros/components/CadastrosAuxiliares/SimpleTaxonomyTab.jsx
+index 16d863b..8ce570c 100644
+--- a/src/pages/Admin/CadastroLivros/components/CadastrosAuxiliares/SimpleTaxonomyTab.jsx
++++ b/src/pages/Admin/CadastroLivros/components/CadastrosAuxiliares/SimpleTaxonomyTab.jsx
+@@ -7,6 +7,7 @@ import Pagination from "../../../../../components/Pagination/Pagination";
+ import usePagination from "../../../../../hooks/usePagination";
+ import MergeModal from "./MergeModal";
+ import { getErrorMessage } from "../../../../../utils/apiError";
++import { filtrarPorBusca } from "../../../../../utils/busca";
+ 
+ /**
+  * SimpleTaxonomyTab
+@@ -69,9 +70,7 @@ export default function SimpleTaxonomyTab({
+     carregar();
+   }, [carregar]);
+ 
+-  const itensFiltrados = itens.filter((item) =>
+-    (item[nomeField] || "").toLowerCase().includes(busca.toLowerCase().trim())
+-  );
++  const itensFiltrados = filtrarPorBusca(itens, busca, (item) => [item[nomeField]]);
+ 
+   const { paginaAtual, totalPaginas, paginaItens, irParaPagina } = usePagination(itensFiltrados);
+ 
+diff --git a/src/pages/Admin/CadastroLivros/components/CadastrosAuxiliares/tabs/AutoresTab.jsx b/src/pages/Admin/CadastroLivros/components/CadastrosAuxiliares/tabs/AutoresTab.jsx
+index 4d2f2e1..d7731a1 100644
+--- a/src/pages/Admin/CadastroLivros/components/CadastrosAuxiliares/tabs/AutoresTab.jsx
++++ b/src/pages/Admin/CadastroLivros/components/CadastrosAuxiliares/tabs/AutoresTab.jsx
+@@ -16,6 +16,7 @@ import {
+   mesclarAutor,
+ } from "../../../../../../services/api";
+ import { getErrorMessage } from "../../../../../../utils/apiError";
++import { filtrarPorBusca } from "../../../../../../utils/busca";
+ 
+ export default function AutoresTab() {
+   const { addToast } = useToast();
+@@ -52,9 +53,7 @@ export default function AutoresTab() {
+     carregar();
+   }, [carregar]);
+ 
+-  const autoresFiltrados = autores.filter((a) =>
+-    (a.autNome || "").toLowerCase().includes(busca.toLowerCase().trim())
+-  );
++  const autoresFiltrados = filtrarPorBusca(autores, busca, (a) => [a.autNome]);
+ 
+   const { paginaAtual, totalPaginas, paginaItens, irParaPagina } = usePagination(autoresFiltrados);
+ 
+diff --git a/src/pages/Admin/Emprestimos/SolicitacoesEmprestimo.jsx b/src/pages/Admin/Emprestimos/SolicitacoesEmprestimo.jsx
+index cae640e..5cc35f9 100644
+--- a/src/pages/Admin/Emprestimos/SolicitacoesEmprestimo.jsx
++++ b/src/pages/Admin/Emprestimos/SolicitacoesEmprestimo.jsx
+@@ -16,6 +16,7 @@ import {
+ import "./Emprestimos.css";
+ import LoadingButton from "../../../components/LoadingButton/LoadingButton";
+ import { useToast } from "../../../contexts/ToastContext";
++import { filtrarPorBusca } from "../../../utils/busca";
+ const statusLabel = {
+   ativo: "Aceita",
+   aceito: "Aceito",
+@@ -34,24 +35,15 @@ const statusLabel = {
+ // };
+ 
+ function filtrarSolicitacoes(solicitacoes, busca) {
+-  const termo = String(busca || "").trim().toLowerCase();
+-  if (!termo) {
+-    return solicitacoes;
+-  }
+-  return solicitacoes.filter((solicitacao) => {
+-    const titulo = String(solicitacao.titulo || solicitacao.empLiv_Titulo || "").toLowerCase();
+-    const codigo = String(solicitacao.codigo || solicitacao.empLiv_Tombo || "").toLowerCase();
+-    const id = String(solicitacao.idEmprestimo || solicitacao.idMovimentacao || "").toLowerCase();
++  return filtrarPorBusca(solicitacoes, busca, (solicitacao) => {
+     const status = String(solicitacao.status || solicitacao.movStatus || "").toLowerCase();
+-    const buscaUsuario = String(solicitacao.usuario || solicitacao.nome || "").toLowerCase();
+-    const termoStatus = statusLabel[status] ? statusLabel[status].toLowerCase() : status;
+-    return (
+-      id.includes(termo) ||
+-      titulo.includes(termo) ||
+-      codigo.includes(termo) ||
+-      buscaUsuario.includes(termo) ||
+-      termoStatus.includes(termo)
+-    );
++    return [
++      solicitacao.idEmprestimo || solicitacao.idMovimentacao,
++      solicitacao.titulo || solicitacao.empLiv_Titulo,
++      solicitacao.codigo || solicitacao.empLiv_Tombo,
++      solicitacao.usuario || solicitacao.nome,
++      statusLabel[status] || status,
++    ];
+   });
+ }
+ function calcHorasRestantes(dataLimite) {
+diff --git a/src/pages/Admin/Emprestimos/utils.busca.test.js b/src/pages/Admin/Emprestimos/utils.busca.test.js
+new file mode 100644
+index 0000000..0acc445
+--- /dev/null
++++ b/src/pages/Admin/Emprestimos/utils.busca.test.js
+@@ -0,0 +1,43 @@
++import { filtrarEmprestimos, filtrarExemplares, filtrarUsuarios } from "./utils";
++
++const usuarios = {
++  1: { nome: "João Álvares", documento: "123.456.789-09", tipo: "Aluno" },
++  2: { nome: "Maria Souza", documento: "98765", tipo: "Aluno" },
++};
++const exemplares = {
++  10: { nome: "Memórias Póstumas de Brás Cubas", tombo: "T-001", isbn: "9788535911664" },
++  11: { nome: "O Pequeno Príncipe", tombo: "T-002" },
++};
++const emprestimos = [
++  { idEmprestimo: 1, idUsuario: 1, idExemplar: 10, movStatus: "Ativo" },
++  { idEmprestimo: 2, idUsuario: 2, idExemplar: 11, movStatus: "Ativo" },
++  { idEmprestimo: 3, idUsuario: 1, idExemplar: 11, movStatus: "Pendente" },
++];
++
++const ids = (lista) => lista.map((e) => e.idEmprestimo);
++
++test("empréstimos: busca sem acento, por tombo sem hífen e por documento sem pontuação", () => {
++  expect(ids(filtrarEmprestimos(emprestimos, "joao alvares", "todos", usuarios, exemplares))).toEqual([1]);
++  expect(ids(filtrarEmprestimos(emprestimos, "memorias postumas", "todos", usuarios, exemplares))).toEqual([1]);
++  expect(ids(filtrarEmprestimos(emprestimos, "t002", "todos", usuarios, exemplares))).toEqual([2]);
++  expect(ids(filtrarEmprestimos(emprestimos, "12345678909", "todos", usuarios, exemplares))).toEqual([1]);
++});
++
++test("empréstimos: pendentes continuam fora da lista e busca vazia devolve os demais", () => {
++  expect(ids(filtrarEmprestimos(emprestimos, "", "todos", usuarios, exemplares))).toEqual([1, 2]);
++  expect(ids(filtrarEmprestimos(emprestimos, undefined, "todos", usuarios, exemplares))).toEqual([1, 2]);
++});
++
++test("empréstimos: tolera erro de digitação só quando não há resultado exato", () => {
++  expect(ids(filtrarEmprestimos(emprestimos, "pricipe", "todos", usuarios, exemplares))).toEqual([2]);
++  expect(filtrarEmprestimos(emprestimos, "xadrez", "todos", usuarios, exemplares)).toEqual([]);
++});
++
++test("usuários e exemplares usam a mesma busca", () => {
++  const lista = Object.values(usuarios);
++  expect(filtrarUsuarios(lista, "joao")).toEqual([usuarios[1]]);
++  expect(filtrarUsuarios(lista, "")).toEqual(lista);
++  const exs = Object.values(exemplares);
++  expect(filtrarExemplares(exs, "principe")).toEqual([exemplares[11]]);
++  expect(filtrarExemplares(exs, "t 001")).toEqual([exemplares[10]]);
++});
+diff --git a/src/pages/Admin/Emprestimos/utils.jsx b/src/pages/Admin/Emprestimos/utils.jsx
+index 3531acb..3977dfd 100644
+--- a/src/pages/Admin/Emprestimos/utils.jsx
++++ b/src/pages/Admin/Emprestimos/utils.jsx
+@@ -1,4 +1,5 @@
+ import { resolverStatus, dataBiblioteca } from "../../../utils/loanStatus";
++import { filtrarPorBusca } from "../../../utils/busca";
+ import {
+   FiAlertCircle,
+   FiAlertTriangle,
+@@ -110,13 +111,16 @@ export function criarCardsResumo(metricas) {
+ }
+ 
+ export function filtrarEmprestimos(emprestimos, busca, filtroStatus, mapUsuarios, mapExemplares) {
+-  const termoBusca = (busca || "").toLowerCase();
++  const elegiveis = emprestimos.filter((emprestimo) => {
++    const isPendente = emprestimo.movStatus === "Pendente" || emprestimo.movTipo === "SOLICITACAO";
++    if (isPendente) return false;
++    return filtroStatus === "todos" || getStatusEmprestimo(emprestimo) === filtroStatus;
++  });
+ 
+-  return emprestimos.filter((emprestimo) => {
++  return filtrarPorBusca(elegiveis, busca, (emprestimo) => {
+     const usuario = mapUsuarios[emprestimo.idUsuario];
+     const exemplar = mapExemplares[emprestimo.idExemplar];
+-
+-    const textoBusca = [
++    return [
+       emprestimo.idEmprestimo,
+       emprestimo.usuario,
+       emprestimo.titulo,
+@@ -128,33 +132,16 @@ export function filtrarEmprestimos(emprestimos, busca, filtroStatus, mapUsuarios
+       exemplar?.tombo,
+       exemplar?.isbn,
+       exemplar?.exeLivISBN,
+-    ]
+-      .filter(Boolean)
+-      .join(" ")
+-      .toLowerCase();
+-
+-    const isPendente = emprestimo.movStatus === "Pendente" || emprestimo.movTipo === "SOLICITACAO";
+-    if (isPendente) return false;
+-
+-    const correspondeBusca = textoBusca.includes(termoBusca);
+-    const statusOk = filtroStatus === "todos" || getStatusEmprestimo(emprestimo) === filtroStatus;
+-
+-    return correspondeBusca && statusOk;
++    ];
+   });
+ }
+ 
+ export function filtrarUsuarios(usuarios, buscaUsuario) {
+-  const termoBusca = (buscaUsuario || "").toLowerCase();
+-  return usuarios.filter((usuario) =>
+-    `${usuario.nome} ${usuario.documento} ${usuario.tipo}`.toLowerCase().includes(termoBusca)
+-  );
++  return filtrarPorBusca(usuarios, buscaUsuario, (usuario) => [usuario.nome, usuario.documento, usuario.tipo]);
+ }
+ 
+ export function filtrarExemplares(exemplares, buscaExemplar) {
+-  const termoBusca = (buscaExemplar || "").toLowerCase();
+-  return exemplares.filter((exemplar) =>
+-    `${exemplar.nome} ${exemplar.tombo} ${exemplar.isbn || ""}`.toLowerCase().includes(termoBusca)
+-  );
++  return filtrarPorBusca(exemplares, buscaExemplar, (exemplar) => [exemplar.nome, exemplar.tombo, exemplar.isbn]);
+ }
+ 
+ export function formatarData(data) {
+diff --git a/src/pages/user/Biblioteca/Biblioteca.jsx b/src/pages/user/Biblioteca/Biblioteca.jsx
+index 001b7c0..a540859 100644
+--- a/src/pages/user/Biblioteca/Biblioteca.jsx
++++ b/src/pages/user/Biblioteca/Biblioteca.jsx
+@@ -19,6 +19,7 @@ export default function Biblioteca() {
+   const [solicitando, setSolicitando] = useState({});
+   const [paginaAtual, setPaginaAtual] = useState(1);
+   const [totalItens, setTotalItens] = useState(0);
++  const [resultadoAproximado, setResultadoAproximado] = useState(false);
+   const { user } = useAuth();
+   const isAluno = user?.tipo?.toLowerCase() === "aluno";
+   const cooldownRef = useRef({});
+@@ -95,6 +96,7 @@ export default function Biblioteca() {
+         if (ativo) {
+           setBooks(Array.isArray(data?.itens) ? data.itens : []);
+           setTotalItens(Number(data?.total ?? 0));
++          setResultadoAproximado(Boolean(data?.aproximado));
+         }
+       } catch (err) {
+         if (!ativo) return;
+@@ -134,6 +136,11 @@ export default function Biblioteca() {
+         <div className="user-empty-state">{error}</div>
+       ) : books.length > 0 ? (
+         <section className="user-library-results">
++          {resultadoAproximado && (
++            <p className="user-library-notice" role="status">
++              Não encontramos exatamente o que você digitou. Estes são resultados parecidos com “{search.trim()}”.
++            </p>
++          )}
+           <div className="shared-book-grid">
+             {books.map((book, index) => {
+               const id = book.idLivro ?? book.id;
+diff --git a/src/pages/user/Biblioteca/Biblioteca.test.jsx b/src/pages/user/Biblioteca/Biblioteca.test.jsx
+index 9857788..eca5ab8 100644
+--- a/src/pages/user/Biblioteca/Biblioteca.test.jsx
++++ b/src/pages/user/Biblioteca/Biblioteca.test.jsx
+@@ -19,3 +19,17 @@ test('navegar entre páginas busca somente os livros da página escolhida', asyn
+   expect(await screen.findByText('Livro da página 2')).toBeInTheDocument();
+   expect(getBooksPage).toHaveBeenLastCalledWith({ page: 2, per_page: 20 });
+ });
++
++test('avisa quando os livros exibidos são resultados parecidos com a busca', async () => {
++  getBooksPage.mockResolvedValue({ itens: [{ idLivro: 1, livTitulo: 'Dom Casmurro' }], total: 1, aproximado: true });
++  render(<Biblioteca />);
++  expect(await screen.findByText('Dom Casmurro')).toBeInTheDocument();
++  expect(screen.getByRole('status')).toHaveTextContent('resultados parecidos');
++});
++
++test('não mostra o aviso quando a busca é exata', async () => {
++  getBooksPage.mockResolvedValue({ itens: [{ idLivro: 1, livTitulo: 'Dom Casmurro' }], total: 1 });
++  render(<Biblioteca />);
++  expect(await screen.findByText('Dom Casmurro')).toBeInTheDocument();
++  expect(screen.queryByRole('status')).not.toBeInTheDocument();
++});
+diff --git a/src/pages/user/UserArea.css b/src/pages/user/UserArea.css
+index 97d7550..bca1119 100644
+--- a/src/pages/user/UserArea.css
++++ b/src/pages/user/UserArea.css
+@@ -169,3 +169,11 @@
+     padding: 16px 14px;
+   }
+ }
++
++.user-library-notice {
++  margin: 0 0 12px;
++  padding: 10px 14px;
++  border-radius: 8px;
++  font-size: 0.92rem;
++  background: rgba(0, 0, 0, 0.05);
++}
+diff --git a/src/utils/busca.js b/src/utils/busca.js
+new file mode 100644
+index 0000000..5917505
+--- /dev/null
++++ b/src/utils/busca.js
+@@ -0,0 +1,100 @@
++/**
++ * Busca tolerante a acentos, caixa, pontuação e pequenos erros de digitação.
++ *
++ * A regra de normalização é a mesma de src/backend/busca.py e da função SQL
++ * public.busca_normalizar: ajustes aqui devem ser espelhados nos outros dois.
++ *
++ * 1. Busca exata: todas as palavras digitadas (em qualquer ordem) precisam aparecer
++ *    no texto, ignorando acentos, maiúsculas e pontuação.
++ * 2. Só quando a exata não encontra nada, aceita palavras com até um ou dois
++ *    caracteres trocados, faltando ou invertidos. Números e códigos (RA, CPF,
++ *    tombo) e palavras curtas nunca usam a busca aproximada.
++ */
++
++export function normalizarBusca(valor) {
++  return String(valor ?? "")
++    .normalize("NFD")
++    .replace(/\p{M}/gu, "")
++    .toLowerCase()
++    .replace(/[^\p{L}\p{N}\s]/gu, "")
++    .replace(/\s+/g, " ")
++    .trim();
++}
++
++export function palavrasDaBusca(termo) {
++  return normalizarBusca(termo).split(" ").filter(Boolean);
++}
++
++function limiteDeErros(tamanho) {
++  if (tamanho < 4) return 0;
++  return tamanho <= 8 ? 1 : 2;
++}
++
++// Distância de Damerau-Levenshtein limitada: devolve limite + 1 ao ultrapassar o máximo.
++function distancia(a, b, limite) {
++  if (Math.abs(a.length - b.length) > limite) return limite + 1;
++  let anterior2 = null;
++  let anterior = Array.from({ length: b.length + 1 }, (_, j) => j);
++  for (let i = 1; i <= a.length; i += 1) {
++    const atual = [i];
++    for (let j = 1; j <= b.length; j += 1) {
++      const custo = a[i - 1] === b[j - 1] ? 0 : 1;
++      let valor = Math.min(anterior[j] + 1, atual[j - 1] + 1, anterior[j - 1] + custo);
++      if (anterior2 && i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
++        valor = Math.min(valor, anterior2[j - 2] + 1);
++      }
++      atual[j] = valor;
++    }
++    if (Math.min(...atual) > limite) return limite + 1;
++    anterior2 = anterior;
++    anterior = atual;
++  }
++  return anterior[b.length];
++}
++
++function palavraSemelhante(palavraDigitada, palavra) {
++  const limite = limiteDeErros(palavraDigitada.length);
++  if (!limite || !/^\p{L}+$/u.test(palavraDigitada)) return false;
++  // Compara com a palavra inteira e com o começo dela, para quem ainda está digitando.
++  return (
++    distancia(palavraDigitada, palavra, limite) <= limite ||
++    distancia(palavraDigitada, palavra.slice(0, palavraDigitada.length), limite) <= limite
++  );
++}
++
++const exata = (texto, partes) => partes.every((p) => texto.includes(p));
++
++function aproximada(texto, partes) {
++  const palavras = texto.split(" ");
++  return partes.every((p) => texto.includes(p) || palavras.some((w) => palavraSemelhante(p, w)));
++}
++
++/** Verdadeiro se `texto` (string ou lista de campos) contém todas as palavras de `termo`. */
++export function correspondeBusca(texto, termo, { aproximado = false } = {}) {
++  const partes = palavrasDaBusca(termo);
++  if (!partes.length) return true;
++  const normalizado = normalizarBusca(Array.isArray(texto) ? texto.filter((t) => t != null).join(" ") : texto);
++  return aproximado ? aproximada(normalizado, partes) : exata(normalizado, partes);
++}
++
++/**
++ * Filtra `itens` pelo `termo`. `obterTextos(item)` devolve os campos pesquisáveis.
++ * Faz a busca exata; só se ela não achar nada tenta a tolerante a erros de digitação.
++ * Devolve `{ itens, aproximado }`.
++ */
++export function buscarEmLista(itens, termo, obterTextos) {
++  const lista = Array.isArray(itens) ? itens : [];
++  const partes = palavrasDaBusca(termo);
++  if (!partes.length) return { itens: lista, aproximado: false };
++  const preparados = lista.map((item) => ({
++    item,
++    texto: normalizarBusca(obterTextos(item).filter((t) => t != null).join(" ")),
++  }));
++  const exatos = preparados.filter(({ texto }) => exata(texto, partes)).map(({ item }) => item);
++  if (exatos.length) return { itens: exatos, aproximado: false };
++  const parecidos = preparados.filter(({ texto }) => aproximada(texto, partes)).map(({ item }) => item);
++  return { itens: parecidos, aproximado: parecidos.length > 0 };
++}
++
++/** Atalho quando só a lista importa. */
++export const filtrarPorBusca = (itens, termo, obterTextos) => buscarEmLista(itens, termo, obterTextos).itens;
+diff --git a/src/utils/busca.test.js b/src/utils/busca.test.js
+new file mode 100644
+index 0000000..2a4deab
+--- /dev/null
++++ b/src/utils/busca.test.js
+@@ -0,0 +1,39 @@
++import casos from "./buscaCasos.json";
++import { buscarEmLista, correspondeBusca, filtrarPorBusca, normalizarBusca } from "./busca";
++
++test.each(casos.normalizar)("normaliza %j como %j (mesma regra do SQL e do Python)", (entrada, saida) => {
++  expect(normalizarBusca(entrada)).toBe(saida);
++});
++
++test.each(casos.exata)("busca exata: %j com %j => %s", (texto, termo, esperado) => {
++  expect(correspondeBusca(texto, termo)).toBe(esperado);
++});
++
++test.each(casos.aproximada)("busca aproximada: %j com %j => %s", (texto, termo, esperado) => {
++  expect(correspondeBusca(texto, termo, { aproximado: true })).toBe(esperado);
++});
++
++test("termo vazio ou nulo devolve tudo sem marcar aproximado", () => {
++  expect(buscarEmLista(["a", "b"], "   ", (t) => [t])).toEqual({ itens: ["a", "b"], aproximado: false });
++  expect(buscarEmLista(["a"], null, (t) => [t]).itens).toEqual(["a"]);
++  expect(buscarEmLista(null, "x", (t) => [t])).toEqual({ itens: [], aproximado: false });
++});
++
++test("palavras em qualquer ordem e entre campos diferentes", () => {
++  const alunos = [
++    { nome: "Maria Souza", turma: "7A" },
++    { nome: "Mario Souza", turma: "8B" },
++  ];
++  expect(filtrarPorBusca(alunos, "souza 7a", (a) => [a.nome, a.turma])).toEqual([alunos[0]]);
++});
++
++test("erro de digitação só entra quando não há resultado exato", () => {
++  const nomes = ["Maria Silva", "Mario Silva"];
++  expect(buscarEmLista(nomes, "maria", (n) => [n])).toEqual({ itens: ["Maria Silva"], aproximado: false });
++  expect(buscarEmLista(nomes, "marja", (n) => [n]).aproximado).toBe(true);
++});
++
++test("campos ausentes são ignorados", () => {
++  const itens = [{ nome: "José", email: null }];
++  expect(filtrarPorBusca(itens, "jose", (i) => [i.nome, i.email, undefined])).toEqual(itens);
++});
+diff --git a/src/utils/buscaCasos.json b/src/utils/buscaCasos.json
+new file mode 100644
+index 0000000..c80c3f8
+--- /dev/null
++++ b/src/utils/buscaCasos.json
+@@ -0,0 +1,36 @@
++{
++  "_doc": "Casos compartilhados por src/utils/busca.test.js e src/backend/tests/test_busca.py. A mesma normalização vale para public.busca_normalizar (SQL).",
++  "normalizar": [
++    ["  João   D'Ávila-Çã!  ", "joao davilaca"],
++    ["123.456.789-09", "12345678909"],
++    ["Guarda-chuva Mágico", "guardachuva magico"],
++    ["MEMÓRIAS PÓSTUMAS", "memorias postumas"],
++    ["Antoine de Saint-Exupéry", "antoine de saintexupery"],
++    ["T-001", "t001"],
++    ["Coração das Trevas", "coracao das trevas"],
++    ["Ñandú Ýü", "nandu yu"],
++    ["", ""]
++  ],
++  "exata": [
++    ["Memórias Póstumas de Brás Cubas", "memorias postumas", true],
++    ["Memórias Póstumas de Brás Cubas", "BRAS cubas", true],
++    ["O Pequeno Príncipe", "principe pequeno", true],
++    ["Guarda-chuva Mágico", "guarda chuva", true],
++    ["Guarda-chuva Mágico", "guardachuva", true],
++    ["T-001", "t001", true],
++    ["123.456.789-09", "123456", true],
++    ["Dom Casmurro", "casmuro", false],
++    ["Dom Casmurro", "xadrez", false],
++    ["RA 12345", "12346", false]
++  ],
++  "aproximada": [
++    ["Dom Casmurro", "casmuro", true],
++    ["Dom Casmurro", "casmrurro", true],
++    ["Harry Potter e a Pedra Filosofal", "hary poter", true],
++    ["Harry Potter e a Pedra Filosofal", "filosofl", true],
++    ["O Pequeno Príncipe", "pricipe", true],
++    ["Ana Lima", "anu", false],
++    ["RA 12345", "12346", false],
++    ["Dom Casmurro", "xadrez", false]
++  ]
++}
+diff --git a/supabase/migrations/20261012120000_busca_sem_acentos.sql b/supabase/migrations/20261012120000_busca_sem_acentos.sql
+new file mode 100644
+index 0000000..21fc859
+--- /dev/null
++++ b/supabase/migrations/20261012120000_busca_sem_acentos.sql
+@@ -0,0 +1,108 @@
++-- Busca sem acentos e sem diferenciar caixa/pontuação no catálogo.
++-- A regra de normalização espelha src/backend/busca.py e src/utils/busca.js:
++-- minúsculas, sem acentos, sem pontuação, espaços simplificados. A busca exige
++-- que todas as palavras digitadas apareçam (em qualquer ordem) no texto do livro,
++-- que reúne título, autores, gênero e tombos. Não depende de extensões do Postgres.
++-- Tolerância a erros de digitação fica na API, só quando esta busca não acha nada.
++
++CREATE OR REPLACE FUNCTION public.busca_normalizar(p_texto text)
++RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path = '' AS $$
++  SELECT btrim(regexp_replace(
++    regexp_replace(
++      lower(translate(coalesce(p_texto, ''),
++        'áàâãäåÁÀÂÃÄÅéèêëÉÈÊËíìîïÍÌÎÏóòôõöÓÒÔÕÖúùûüÚÙÛÜçÇñÑýÿÝ',
++        'aaaaaaAAAAAAeeeeEEEEiiiiIIIIoooooOOOOOuuuuUUUUcCnNyyY')),
++      '[^[:alnum:][:space:]]', '', 'g'),
++    '\s+', ' ', 'g'));
++$$;
++
++CREATE OR REPLACE FUNCTION public.busca_corresponde(p_texto text, p_busca text)
++RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path = '' AS $$
++  SELECT NOT EXISTS (
++    SELECT 1
++    FROM unnest(string_to_array(public.busca_normalizar(p_busca), ' ')) AS t(palavra)
++    WHERE palavra <> '' AND strpos(public.busca_normalizar(p_texto), palavra) = 0
++  );
++$$;
++
++REVOKE ALL ON FUNCTION public.busca_normalizar(text) FROM PUBLIC, anon, authenticated;
++REVOKE ALL ON FUNCTION public.busca_corresponde(text, text) FROM PUBLIC, anon, authenticated;
++GRANT EXECUTE ON FUNCTION public.busca_normalizar(text) TO service_role;
++GRANT EXECUTE ON FUNCTION public.busca_corresponde(text, text) TO service_role;
++
++CREATE OR REPLACE FUNCTION public.catalogo_livros(
++  p_busca text DEFAULT NULL,
++  p_pagina integer DEFAULT 1,
++  p_por_pagina integer DEFAULT 20,
++  p_incluir_inativos boolean DEFAULT false,
++  p_incluir_sem_exemplares boolean DEFAULT false
++) RETURNS jsonb
++LANGUAGE sql STABLE SECURITY INVOKER SET search_path = '' AS $$
++WITH autores AS (
++  SELECT la."idLivro", string_agg(a."autNome", ', ' ORDER BY a."autNome") AS nomes
++  FROM public."LivroAutor" la
++  JOIN public."Autor" a USING ("idAutor")
++  GROUP BY la."idLivro"
++), categorias AS (
++  SELECT DISTINCT ON (lc."idLivro") lc."idLivro", c."idCategoria", c."catNome"
++  FROM public."LivroCategoria" lc
++  JOIN public."Categoria" c USING ("idCategoria")
++  ORDER BY lc."idLivro", c."idCategoria"
++), generos AS (
++  SELECT DISTINCT ON (lg."idLivro") lg."idLivro", g."idGenero", g."genNome"
++  FROM public."LivroGenero" lg
++  JOIN public."Genero" g USING ("idGenero")
++  ORDER BY lg."idLivro", g."idGenero"
++), exemplares AS (
++  SELECT e."idLivro",
++    count(*)::integer AS cadastrados,
++    count(*) FILTER (WHERE lower(coalesce(e."exeLivStatus", '')) NOT LIKE '%desativado%')::integer AS total,
++    count(*) FILTER (WHERE lower(coalesce(e."exeLivStatus", '')) LIKE '%dispon%')::integer AS disponiveis,
++    count(*) FILTER (WHERE lower(coalesce(e."exeLivStatus", '')) LIKE '%emprest%')::integer AS emprestados,
++    count(*) FILTER (WHERE lower(coalesce(e."exeLivStatus", '')) LIKE '%reserv%')::integer AS reservados,
++    string_agg(e."exeLivTombo", ' ') AS tombos
++  FROM public."Exemplar" e
++  GROUP BY e."idLivro"
++), catalogo AS (
++  SELECT l."idLivro",
++    to_jsonb(l) || jsonb_build_object(
++      'livAutor', coalesce(a.nomes, 'Autor desconhecido'),
++      'livEditora', ed."ediNome",
++      'ediCidade', coalesce(ed."ediCidade", ''),
++      'ediEstado', coalesce(ed."ediEstado", ''),
++      'ediPais', coalesce(ed."ediPais", ''),
++      'idCategoria', c."idCategoria",
++      'livCategoria', c."catNome",
++      'idGenero', g."idGenero",
++      'livGenero', g."genNome",
++      'exemplares_cadastrados', coalesce(ex.cadastrados, 0),
++      'exemplares_desativados', coalesce(ex.cadastrados, 0) - coalesce(ex.total, 0),
++      'total_exemplares', coalesce(ex.total, 0),
++      'disponiveis', coalesce(ex.disponiveis, 0),
++      'emprestados', coalesce(ex.emprestados, 0),
++      'reservados', coalesce(ex.reservados, 0)
++    ) AS item
++  FROM public."Livro" l
++  LEFT JOIN autores a USING ("idLivro")
++  LEFT JOIN categorias c USING ("idLivro")
++  LEFT JOIN generos g USING ("idLivro")
++  LEFT JOIN exemplares ex USING ("idLivro")
++  LEFT JOIN public."Editora" ed USING ("idEditora")
++  WHERE (p_incluir_inativos OR l."livAtivo")
++    AND (p_incluir_sem_exemplares OR coalesce(ex.total, 0) > 0)
++    AND public.busca_corresponde(
++      concat_ws(' ', l."livTitulo", a.nomes, g."genNome", ex.tombos), p_busca)
++), pagina AS (
++  SELECT * FROM catalogo ORDER BY "idLivro"
++  OFFSET (greatest(p_pagina, 1) - 1) * greatest(p_por_pagina, 1)
++  LIMIT greatest(p_por_pagina, 1)
++)
++SELECT jsonb_build_object(
++  'itens', coalesce((SELECT jsonb_agg(item ORDER BY "idLivro") FROM pagina), '[]'::jsonb),
++  'total', (SELECT count(*) FROM catalogo)
++);
++$$;
++
++REVOKE ALL ON FUNCTION public.catalogo_livros(text,integer,integer,boolean,boolean) FROM PUBLIC, anon, authenticated;
++GRANT EXECUTE ON FUNCTION public.catalogo_livros(text,integer,integer,boolean,boolean) TO service_role;
++NOTIFY pgrst, 'reload schema';
+-- 
+2.43.0
+
